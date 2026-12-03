@@ -184,8 +184,13 @@ fn render_open_enum(result: &mut String, ty: &str, backing: &str, choices: Vec<(
 }
 
 fn unique(mut name: String, key: u64, seen: &mut BTreeSet<String>) -> String {
+    let upper = name.chars().all(|c| !c.is_ascii_lowercase());
     while !seen.insert(name.clone()) {
-        write!(name, "_{key:x}").unwrap();
+        if upper {
+            write!(name, "_{key:X}").unwrap();
+        } else {
+            write!(name, "_{key:x}").unwrap();
+        }
     }
     name
 }
