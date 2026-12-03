@@ -93,7 +93,31 @@ fn pascal(name: &str) -> String {
     name
 }
 
+fn strip_default_tag(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    let Some(start) = lower.find("(default)") else {
+        return label.trim().to_owned();
+    };
+    let mut out = String::with_capacity(label.len());
+    out.push_str(&label[..start]);
+    out.push_str(&label[start + "(default)".len()..]);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_bool_choices(choices: &[(u64, String)]) -> bool {
+    if choices.len() != 2 || choices[0].0 != 0 || choices[1].0 != 1 {
+        return false;
+    }
+    let zero = strip_default_tag(&choices[0].1).to_ascii_lowercase();
+    let one = strip_default_tag(&choices[1].1).to_ascii_lowercase();
+    matches!(
+        (zero.as_str(), one.as_str()),
+        ("disable" | "disabled", "enable" | "enabled") | ("false", "true") | ("no", "yes")
+    )
+}
+
 fn choice_name(label: &str) -> String {
+    let label = strip_default_tag(label);
     for (symbol, words) in [
         ("<=", "At Most"),
         (">=", "At Least"),
@@ -104,7 +128,7 @@ fn choice_name(label: &str) -> String {
             return pascal(&format!("{words} {}", value.replace('.', " Point ")));
         }
     }
-    pascal(label)
+    pascal(&label)
 }
 
 /// The verified defaults must be representable by the `TryFromBytes` view.
@@ -215,31 +239,35 @@ pub(crate) fn render(
                 render_flags(&mut result, &ty, f.rust, flags);
             } else if flags.is_empty() && !choices.is_empty() {
                 if let Some(extras) = enum_default_extras(f, defaults, &choices) {
-                    ty = unique(
-                        format!("{}{}", rust_record, pascal(&f.item.name)),
-                        f.offset as u64,
-                        &mut seen_types,
-                    );
-                    writeln!(result, "#[repr({})]\n#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]\npub enum {ty} {{", f.rust).unwrap();
-                    let mut seen_variants = BTreeSet::new();
-                    for (value, label) in choices {
-                        let variant = unique(choice_name(&label), value, &mut seen_variants);
-                        writeln!(
-                            result,
-                            "    #[doc = {label:?}]\n    {variant} = {value:#x},"
-                        )
-                        .unwrap();
-                    }
-                    for value in extras {
-                        let variant = unique(
-                            format!("Undocumented0x{value:02X}"),
-                            value,
-                            &mut seen_variants,
+                    if f.rust == "u8" && extras.is_empty() && is_bool_choices(&choices) {
+                        ty = "bool".to_owned();
+                    } else {
+                        ty = unique(
+                            format!("{}{}", rust_record, pascal(&f.item.name)),
+                            f.offset as u64,
+                            &mut seen_types,
                         );
-                        writeln!(result, "    /// Present in the image defaults, but not described by the header.\n    {variant} = {value:#x},").unwrap();
+                        writeln!(result, "#[repr({})]\n#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]\npub enum {ty} {{", f.rust).unwrap();
+                        let mut seen_variants = BTreeSet::new();
+                        for (value, label) in choices {
+                            let variant = unique(choice_name(&label), value, &mut seen_variants);
+                            writeln!(
+                                result,
+                                "    #[doc = {label:?}]\n    {variant} = {value:#x},"
+                            )
+                            .unwrap();
+                        }
+                        for value in extras {
+                            let variant = unique(
+                                format!("Undocumented0x{value:02X}"),
+                                value,
+                                &mut seen_variants,
+                            );
+                            writeln!(result, "    /// Present in the image defaults, but not described by the header.\n    {variant} = {value:#x},").unwrap();
+                        }
+                        result.push_str("}\n\n");
+                        enums += 1;
                     }
-                    result.push_str("}\n\n");
-                    enums += 1;
                 } else {
                     writeln!(layout, "    /// Kept as an integer: documented choices do not cover the pinned default or width.").unwrap();
                 }
@@ -296,6 +324,15 @@ mod tests {
         assert_eq!(pascal("512 Bytes"), "Bytes512");
         assert_eq!(choice_name("<1.5Gbps"), "Below1Point5Gbps");
         assert_eq!(choice_name(">4Gbps"), "Above4Gbps");
+        assert_eq!(choice_name("Auto(Default)"), "Auto");
         assert_eq!(snake("Type"), "field_type");
+        assert!(is_bool_choices(&[
+            (0, "Disable (Default)".into()),
+            (1, "Enable".into()),
+        ]));
+        assert!(!is_bool_choices(&[
+            (0, "Initialize".into()),
+            (1, "Skip".into()),
+        ]));
     }
 }

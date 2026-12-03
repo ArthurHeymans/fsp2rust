@@ -14,16 +14,39 @@ static MEMBER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static OFFSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Offset\s+(0x[0-9a-f]+)\b").unwrap());
-static NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(0x[0-9a-f]+|[0-9]+)\s*:\s*(.+)$").unwrap());
-// A period followed by whitespace can separate choices; a decimal point
-// inside an option label (e.g. `<1.5Gbps`) must not split that choice.
-static SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;]\s*|\.\s+").unwrap());
-// Vendor formats include `BIT0: RAM`, `BIT0-RAM`, `[BIT0] - RAM` and
-// `BIT0-1: Reserved`. Require an explicit label separator, not a passing
-// mention, and allow the list after punctuation or `BitMask where ...`.
+// Choice clauses can appear at the start of a line or inline after punctuation
+// or introducer words (e.g. `Available options: 0:CS0, 1:CS1`, `Support.0: Disable; 1: Enable`).
+static COLON_CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\n,;:.]|\b(?:are|options|modes|values))\s*(0x[0-9a-f]+|[0-9]+)\s*:")
+        .unwrap()
+});
+// Spaced dash choices such as `Valid values 0 - 1ns , 1 - 32ns` or `0 - Auto, 2-Gear 2`.
+// Labels are checked in code so numeric ranges like `0-200` are never mistaken for choices.
+static DASH_CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\n,;:.]|\b(?:are|options|modes|values))\s*(0x[0-9a-f]+|[0-9]+)\s*-\s*")
+        .unwrap()
+});
+// Equals choices such as `0=Disable (default), 1=Apply ...`.
+static EQUALS_CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[\n,;:.]|\b(?:are|options|modes|values|where))\s*(0x[0-9a-f]+|[0-9]+)\s*=\s*",
+    )
+    .unwrap()
+});
+// Stop a choice label at a sentence boundary (`. ` or `.Capital` like `.For all VR Indexes`),
+// a newline followed by `$EN_DIS`, or a semicolon/comma before trailing prose.
+// Decimal points like `1.5Gbps` are followed by a digit and stay intact.
+static CHOICE_LABEL_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\.\s+|\.[A-Z]|\n\s*\$)").unwrap());
+// Trailing prose after the final choice in a list often follows `, `, `; `, or ` - `.
+static LAST_CHOICE_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:[,;]\s+|\s+-\s+)").unwrap());
+static FRACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d/\d").unwrap());
+// Vendor formats include `BIT0: RAM`, `BIT0-RAM`, `[BIT0] - RAM`, `Bit[0]: RAM`,
+// and `BIT0-1: Reserved` / `Bit[3:1]: Reserved`. Require an explicit label separator,
+// not a passing mention, and allow the list after punctuation or `BitMask where ...`.
 static BIT_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[\n,;:.]|\bwhere)\s*\[?bit\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*\]?\s*[:–-]")
+    Regex::new(r"(?i)(?:^|[\n,;:.]|\bwhere)\s*\[?bit\s*\[?(\d+)(?:\s*[-–:]\s*(\d+))?\]?\s*[:–-]")
         .unwrap()
 });
 static BIT_LABEL_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\.\s+|\n\s*\$)").unwrap());
@@ -119,48 +142,97 @@ impl Member {
         })
     }
 
-    pub fn choices(&self) -> Vec<(u64, String)> {
-        let mut choices = BTreeMap::new();
-        for line in &self.doc {
-            let line = line.replace("<b>", "").replace("</b>", "");
-            // An explicit choice list can follow a sentence, as in SkipMpInit.
-            // Don't treat a stray numeric clause in otherwise free-form prose as a list.
-            let suffix = if NUMBER.is_match(&line) {
-                line.as_str()
-            } else if let Some((_, suffix)) = line.rsplit_once(". 0:") {
-                &line[line.len() - suffix.len() - 2..]
-            } else {
-                continue;
-            };
-            let chunks: Vec<_> = SEP.split(suffix).filter(|s| !s.trim().is_empty()).collect();
-            if !NUMBER.is_match(&line) && chunks.len() < 2 {
+    fn parse_choices(doc: &str, pattern: &Regex, dash_mode: bool) -> Vec<(u64, String)> {
+        if doc.to_ascii_lowercase().contains("define default value") {
+            return Vec::new();
+        }
+        let mut clauses = pattern.captures_iter(doc).peekable();
+        let mut choices: BTreeMap<u64, String> = BTreeMap::new();
+        while let Some(clause) = clauses.next() {
+            let marker = clause.get(0).unwrap();
+            let is_last = clauses.peek().is_none();
+            let end = clauses
+                .peek()
+                .map_or(doc.len(), |next| next.get(0).unwrap().start());
+            let raw = &doc[marker.end()..end];
+            // If this is an equals-clause and the very next char is `=`, it was `==`.
+            if raw.starts_with('=') {
                 continue;
             }
-            let parsed: Option<Vec<_>> = chunks
-                .iter()
-                .map(|s| {
-                    let m = NUMBER.captures(s.trim())?;
-                    let label = m[2].trim().trim_end_matches('.');
-                    // Reject masks, formulas, and incidental prose following a number.
-                    if label.len() > 48 || label.contains(['=', ':', '%', '/', '[', ']']) {
-                        return None;
-                    }
-                    Some((number(&m[1])?, label.to_string()))
-                })
-                .collect();
-            if let Some(parsed) = parsed {
-                for (value, label) in parsed {
-                    if choices.get(&value).is_some_and(|prev| prev != &label) {
-                        return Vec::new();
-                    }
-                    choices.insert(value, label);
+            let raw = CHOICE_LABEL_END.split(raw).next().unwrap();
+            let raw = if is_last {
+                LAST_CHOICE_TAIL.split(raw).next().unwrap()
+            } else {
+                raw
+            };
+            let label = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = label.trim_end_matches([',', ';', '.']).trim();
+            if label.is_empty()
+                || label.len() > 64
+                || label.contains(['=', ':', '%', '[', ']', '*', '^'])
+                || FRACTION.is_match(label)
+            {
+                continue;
+            }
+            if dash_mode {
+                // Reject pure numeric range endpoints like `0-200` or `0-63999`.
+                let first_token = label.split_whitespace().next().unwrap_or("");
+                if first_token.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    continue;
+                }
+            }
+            let Some(value) = number(&clause[1]) else {
+                continue;
+            };
+            if let Some(prev) = choices.get(&value) {
+                if !prev.eq_ignore_ascii_case(label) {
+                    return Vec::new();
+                }
+            } else {
+                choices.insert(value, label.to_string());
+            }
+        }
+        if choices.len() < 2 {
+            return Vec::new();
+        }
+        // Reject continuous numeric scales such as `0=Minimal, 1000=Maximum`.
+        let lower_labels: Vec<_> = choices.values().map(|l| l.to_ascii_lowercase()).collect();
+        if lower_labels.iter().any(|l| l.contains("minimal"))
+            && lower_labels.iter().any(|l| l.contains("maximum"))
+        {
+            return Vec::new();
+        }
+        choices.into_iter().collect()
+    }
+
+    pub fn choices(&self) -> Vec<(u64, String)> {
+        let doc = self
+            .doc
+            .iter()
+            .filter(|d| d.as_str() != "$EN_DIS")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("<b>", "")
+            .replace("</b>", "");
+        let lower = doc.to_ascii_lowercase();
+        let choices = Self::parse_choices(&doc, &COLON_CHOICE, false);
+        if !choices.is_empty() {
+            return choices;
+        }
+        if !lower.contains("...") && !lower.contains("increments") {
+            let choices = Self::parse_choices(&doc, &DASH_CHOICE, true);
+            if !choices.is_empty() {
+                return choices;
+            }
+            if !lower.contains("range") && !lower.contains("units") {
+                let choices = Self::parse_choices(&doc, &EQUALS_CHOICE, false);
+                if !choices.is_empty() {
+                    return choices;
                 }
             }
         }
-        if choices.len() >= 2 {
-            return choices.into_iter().collect();
-        }
-        if (!self.array || self.documents_elements()) && self.doc.iter().any(|d| d == "$EN_DIS") {
+        if self.doc.iter().any(|d| d == "$EN_DIS") {
             return vec![(0, "Disabled".into()), (1, "Enabled".into())];
         }
         Vec::new()
@@ -339,6 +411,14 @@ mod tests {
                 "[BIT0] - WoV; [BIT1] - BT Sideband; [BIT2] - 0: Off, 1: On.",
                 vec![(0, "WoV"), (1, "BT Sideband")],
             ),
+            (
+                "Bit[0]: Enable Lpmode0p5, Bit[1]: Enable Lpmode2, Bit[2]: Enable Lpmode3",
+                vec![
+                    (0, "Enable Lpmode0p5"),
+                    (1, "Enable Lpmode2"),
+                    (2, "Enable Lpmode3"),
+                ],
+            ),
         ] {
             member.doc = comment.lines().map(str::to_owned).collect();
             assert_eq!(
@@ -381,5 +461,46 @@ mod tests {
             inline.choices(),
             vec![(0, "Initialize".into()), (1, "Skip".into())]
         );
+
+        let mut wrapped = fields[1].clone();
+        wrapped.doc = vec![
+            "Available options: 0:CS0,".into(),
+            "1:CS1. Extra prose.".into(),
+        ];
+        assert_eq!(
+            wrapped.choices(),
+            vec![(0, "CS0".into()), (1, "CS1".into())]
+        );
+
+        let mut no_space_dot = fields[1].clone();
+        no_space_dot.doc = vec![
+            "Enable/Disable Resizable BAR.0: Disable; 1: Enable; 2: Auto(Default).".into(),
+            "$EN_DIS".into(),
+        ];
+        assert_eq!(
+            no_space_dot.choices(),
+            vec![
+                (0, "Disable".into()),
+                (1, "Enable".into()),
+                (2, "Auto(Default)".into()),
+            ]
+        );
+
+        let mut dash_choices = fields[1].clone();
+        dash_choices.doc = vec!["Valid values 0 - 1ns , 1 - 32ns , 2 - 1024ns".into()];
+        assert_eq!(
+            dash_choices.choices(),
+            vec![(0, "1ns".into()), (1, "32ns".into()), (2, "1024ns".into()),]
+        );
+
+        let mut numeric_range = fields[1].clone();
+        numeric_range.doc = vec!["0(Default)=Minimal, 1000=Maximum".into()];
+        assert!(numeric_range.choices().is_empty());
+
+        let mut size_copy_paste = fields[1].clone();
+        size_copy_paste.doc = vec![
+            "Enable/Disable. 0: Disable, define default value of PrmrrSize , 1: enable".into(),
+        ];
+        assert!(size_copy_paste.choices().is_empty());
     }
 }

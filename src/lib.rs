@@ -203,6 +203,24 @@ impl Layout<'_> {
         };
         for &(name, c_type, relative, doc) in fields {
             let (rust, width) = scalar(c_type).unwrap();
+            let explicit_choices = if name == "BootMode" {
+                vec![
+                    (0x00, "Full Configuration".into()),
+                    (0x01, "Minimal Configuration".into()),
+                    (0x02, "Assuming No Configuration Changes".into()),
+                    (0x03, "Full Configuration Plus Diagnostics".into()),
+                    (0x04, "Default Settings".into()),
+                    (0x05, "On S4 Resume".into()),
+                    (0x06, "On S5 Resume".into()),
+                    (0x07, "Mfg Mode Settings".into()),
+                    (0x10, "On S2 Resume".into()),
+                    (0x11, "On S3 Resume".into()),
+                    (0x12, "On Flash Update".into()),
+                    (0x20, "In Recovery Mode".into()),
+                ]
+            } else {
+                Vec::new()
+            };
             self.fields.push(Field {
                 item: Member {
                     name: format!("Arch{name}"),
@@ -214,7 +232,7 @@ impl Layout<'_> {
                     pointer: false,
                 },
                 c_path: format!("{path}.{name}"),
-                explicit_choices: Vec::new(),
+                explicit_choices,
                 offset: offset + relative,
                 rust,
                 width,
