@@ -131,15 +131,8 @@ impl Member {
         flags.into_iter().collect()
     }
 
-    pub fn documents_elements(&self) -> bool {
-        self.doc.iter().any(|line| {
-            let line = line.to_ascii_lowercase();
-            // Some comments describe the entire array, not its element domain.
-            line.contains(" each ")
-                || line.contains(" per ")
-                || line.starts_with("each ")
-                || line.starts_with("per ")
-        })
+    pub fn has_en_dis(&self) -> bool {
+        self.doc.iter().any(|d| d == "$EN_DIS")
     }
 
     fn parse_choices(doc: &str, pattern: &Regex, dash_mode: bool) -> Vec<(u64, String)> {
@@ -157,7 +150,7 @@ impl Member {
             let raw = &doc[marker.end()..end];
             // If this is an equals-clause and the very next char is `=`, it was `==`.
             if raw.starts_with('=') {
-                continue;
+                return Vec::new();
             }
             let raw = CHOICE_LABEL_END.split(raw).next().unwrap();
             let raw = if is_last {
@@ -167,22 +160,20 @@ impl Member {
             };
             let label = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             let label = label.trim_end_matches([',', ';', '.']).trim();
+            // All-or-nothing: never silently drop a clause and emit a partial set.
             if label.is_empty()
                 || label.len() > 64
-                || label.contains(['=', ':', '%', '[', ']', '*', '^'])
+                || label.contains(['=', ':', '[', ']', '*', '^'])
                 || FRACTION.is_match(label)
             {
-                continue;
+                return Vec::new();
             }
-            if dash_mode {
+            if dash_mode && label.chars().all(|c| c.is_ascii_digit() || c == '.') {
                 // Reject pure numeric range endpoints like `0-200` or `0-63999`.
-                let first_token = label.split_whitespace().next().unwrap_or("");
-                if first_token.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    continue;
-                }
+                return Vec::new();
             }
             let Some(value) = number(&clause[1]) else {
-                continue;
+                return Vec::new();
             };
             if let Some(prev) = choices.get(&value) {
                 if !prev.eq_ignore_ascii_case(label) {
@@ -216,6 +207,14 @@ impl Member {
             .replace("<b>", "")
             .replace("</b>", "");
         let lower = doc.to_ascii_lowercase();
+        // Never treat a bitmask field (e.g. `CpuPcieRpEnableMask`, "One bit for each port")
+        // as an enumeration of 0/1 values.
+        if self.name.to_ascii_lowercase().contains("mask")
+            || lower.contains("one bit for each")
+            || lower.contains("bitmask")
+        {
+            return Vec::new();
+        }
         let choices = Self::parse_choices(&doc, &COLON_CHOICE, false);
         if !choices.is_empty() {
             return choices;
@@ -232,7 +231,7 @@ impl Member {
                 }
             }
         }
-        if self.doc.iter().any(|d| d == "$EN_DIS") {
+        if self.has_en_dis() {
             return vec![(0, "Disabled".into()), (1, "Enabled".into())];
         }
         Vec::new()
@@ -502,5 +501,45 @@ mod tests {
             "Enable/Disable. 0: Disable, define default value of PrmrrSize , 1: enable".into(),
         ];
         assert!(size_copy_paste.choices().is_empty());
+
+        // Mask fields must never become 0/1 choices.
+        let mut mask_field = fields[1].clone();
+        mask_field.name = "CpuPcieRpEnableMask".into();
+        mask_field.doc = vec![
+            "Enable/disable PCIE Root Ports. 0: disable, 1: enable. One bit for each port, bit0 for port1.".into(),
+        ];
+        assert!(mask_field.choices().is_empty());
+
+        // Percentage labels are accepted when all clauses parse cleanly.
+        let mut ssc = fields[1].clone();
+        ssc.doc = vec!["Pcie Ref Pll SSC. 0x0: 0.0%, 0x1: 0.1%, 0xFE: Disable, 0xFF: Auto".into()];
+        assert_eq!(
+            ssc.choices(),
+            vec![
+                (0x0, "0.0%".into()),
+                (0x1, "0.1%".into()),
+                (0xfe, "Disable".into()),
+                (0xff, "Auto".into()),
+            ]
+        );
+
+        // Dash choices keep `1-1 Gear 1` and don't drop it.
+        let mut gear = fields[1].clone();
+        gear.doc = vec!["Gear Selection. 0 - Auto, 1-1 Gear 1, 2-Gear 2".into()];
+        assert_eq!(
+            gear.choices(),
+            vec![
+                (0, "Auto".into()),
+                (1, "1 Gear 1".into()),
+                (2, "Gear 2".into()),
+            ]
+        );
+
+        // All-or-nothing: an overlong clause rejects the whole list instead of truncating it.
+        let mut partial = fields[1].clone();
+        partial.doc = vec![
+            "0x0 = no overclocking, 0x1 = this label is deliberately far longer than sixty four characters so it must reject the whole list, 0x2 = elevated".into(),
+        ];
+        assert!(partial.choices().is_empty());
     }
 }

@@ -104,20 +104,30 @@ fn strip_default_tag(label: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_bool_choices(choices: &[(u64, String)]) -> bool {
+fn is_bool_choices(choices: &[(u64, String)], has_en_dis: bool) -> bool {
     if choices.len() != 2 || choices[0].0 != 0 || choices[1].0 != 1 {
         return false;
     }
     let zero = strip_default_tag(&choices[0].1).to_ascii_lowercase();
     let one = strip_default_tag(&choices[1].1).to_ascii_lowercase();
-    matches!(
+    if matches!(
         (zero.as_str(), one.as_str()),
         ("disable" | "disabled", "enable" | "enabled") | ("false", "true") | ("no", "yes")
-    )
+    ) {
+        return true;
+    }
+    has_en_dis
+        && (zero.starts_with("disable") || zero.starts_with("false"))
+        && (one.starts_with("enable") || one.starts_with("true"))
 }
 
 fn choice_name(label: &str) -> String {
     let label = strip_default_tag(label);
+    let label = if let Some(pct) = label.strip_suffix('%') {
+        format!("Pct {}", pct.trim().replace('.', " Point "))
+    } else {
+        label
+    };
     for (symbol, words) in [
         ("<=", "At Most"),
         (">=", "At Least"),
@@ -131,32 +141,46 @@ fn choice_name(label: &str) -> String {
     pascal(&label)
 }
 
-/// The verified defaults must be representable by the `TryFromBytes` view.
-/// For a documented per-element array, retain otherwise unknown encodings
-/// actually seen in the selected image, without assigning them a meaning.
-fn enum_default_extras(
-    f: &Field,
-    defaults: &[u8],
-    choices: &[(u64, String)],
-) -> Option<BTreeSet<u64>> {
-    let fits = |n: u64| f.width == 8 || n < (1u64 << (f.width * 8));
-    if !choices.iter().all(|(value, _)| fits(*value)) {
-        return None;
+fn const_name(label: &str) -> String {
+    let name = snake(&choice_name(label)).to_ascii_uppercase();
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("VALUE_{name}")
+    } else {
+        name
     }
+}
+
+fn all_choices_fit(f: &Field, choices: &[(u64, String)]) -> bool {
+    let fits = |n: u64| f.width == 8 || n < (1u64 << (f.width * 8));
+    choices.iter().all(|(value, _)| fits(*value))
+}
+
+fn defaults_covered(f: &Field, defaults: &[u8], choices: &[(u64, String)]) -> bool {
     let end = f.offset + f.width * f.count;
-    let mut extras = BTreeSet::new();
-    let mut known = false;
-    for bytes in defaults[f.offset..end].chunks_exact(f.width) {
+    defaults[f.offset..end].chunks_exact(f.width).all(|bytes| {
         let mut wire = [0; 8];
         wire[..f.width].copy_from_slice(bytes);
         let value = u64::from_le_bytes(wire);
-        if choices.iter().any(|(known_value, _)| *known_value == value) {
-            known = true;
-        } else {
-            extras.insert(value);
-        }
+        choices.iter().any(|(known, _)| *known == value)
+    })
+}
+
+fn render_open_enum(result: &mut String, ty: &str, backing: &str, choices: Vec<(u64, String)>) {
+    writeln!(
+        result,
+        "#[repr(C, packed)]\n#[derive(Clone, Copy, Debug, Eq, PartialEq, zerocopy::FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]\npub struct {ty}(pub {backing});\n\nimpl {ty} {{"
+    )
+    .unwrap();
+    let mut names = BTreeSet::new();
+    for (value, label) in choices {
+        let name = unique(const_name(&label), value, &mut names);
+        writeln!(
+            result,
+            "    #[doc = {label:?}]\n    pub const {name}: Self = Self({value:#x});"
+        )
+        .unwrap();
     }
-    (extras.is_empty() || (f.item.array && known && f.item.documents_elements())).then_some(extras)
+    result.push_str("}\n\n");
 }
 
 fn unique(mut name: String, key: u64, seen: &mut BTreeSet<String>) -> String {
@@ -189,7 +213,7 @@ fn render_flags(result: &mut String, ty: &str, backing: &str, flags: Vec<(u32, S
 }
 
 pub(crate) fn render(
-    kind: Kind,
+    c: &Component<'_>,
     signature: [u8; 8],
     defaults: &[u8],
     fields: &[Field],
@@ -201,10 +225,14 @@ pub(crate) fn render(
     result.push_str(
         "use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};\n\n",
     );
+    result.push_str(
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum UpdError {\n    BadSignature,\n    BadSize { expected: usize, actual: usize },\n    ImageMismatch {\n        actual_id: [u8; 8],\n        actual_revision: u32,\n        actual_extended_revision: u16,\n    },\n    InvalidField {\n        name: &'static str,\n        offset: usize,\n        value: u64,\n    },\n}\n\nimpl ::core::fmt::Display for UpdError {\n    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {\n        match *self {\n            Self::BadSignature => f.write_str(\"UPD signature mismatch\"),\n            Self::BadSize { expected, actual } => write!(f, \"UPD size mismatch: expected {expected:#x}, got {actual:#x}\"),\n            Self::ImageMismatch { actual_id, actual_revision, actual_extended_revision } => write!(f, \"FSP image mismatch: id={actual_id:?} rev={actual_revision:#x} ext={actual_extended_revision:#x}\"),\n            Self::InvalidField { name, offset, value } => write!(f, \"invalid value {value:#x} for UPD field {name} at offset {offset:#x}\"),\n        }\n    }\n}\n\n",
+    );
     let mut layout = String::new();
-    let rust_record = kind.rust_record();
+    let rust_record = c.kind.rust_record();
     writeln!(layout, "#[repr(C, packed)]\n#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]\npub struct {rust_record} {{").unwrap();
     let mut assertions = String::new();
+    let mut validations = String::new();
     let mut seen_names = BTreeSet::new();
     let mut seen_types = BTreeSet::new();
     let mut enums = 0;
@@ -237,39 +265,66 @@ pub(crate) fn render(
                     &mut seen_types,
                 );
                 render_flags(&mut result, &ty, f.rust, flags);
-            } else if flags.is_empty() && !choices.is_empty() {
-                if let Some(extras) = enum_default_extras(f, defaults, &choices) {
-                    if f.rust == "u8" && extras.is_empty() && is_bool_choices(&choices) {
-                        ty = "bool".to_owned();
+            } else if flags.is_empty() && !choices.is_empty() && all_choices_fit(f, &choices) {
+                if f.rust == "u8"
+                    && is_bool_choices(&choices, f.item.has_en_dis())
+                    && defaults_covered(f, defaults, &choices)
+                {
+                    ty = "bool".to_owned();
+                    writeln!(layout, "    /// raw: true = 1, false = 0").unwrap();
+                    if f.item.array {
+                        writeln!(
+                            validations,
+                            "        for i in 0..{} {{\n            let b = bytes[{:#x} + i];\n            if b > 1 {{ return Err(UpdError::InvalidField {{ name: {name:?}, offset: {:#x} + i, value: u64::from(b) }}); }}\n        }}",
+                            f.count, f.offset, f.offset
+                        )
+                        .unwrap();
                     } else {
-                        ty = unique(
-                            format!("{}{}", rust_record, pascal(&f.item.name)),
-                            f.offset as u64,
-                            &mut seen_types,
-                        );
-                        writeln!(result, "#[repr({})]\n#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]\npub enum {ty} {{", f.rust).unwrap();
-                        let mut seen_variants = BTreeSet::new();
-                        for (value, label) in choices {
-                            let variant = unique(choice_name(&label), value, &mut seen_variants);
-                            writeln!(
-                                result,
-                                "    #[doc = {label:?}]\n    {variant} = {value:#x},"
-                            )
-                            .unwrap();
-                        }
-                        for value in extras {
-                            let variant = unique(
-                                format!("Undocumented0x{value:02X}"),
-                                value,
-                                &mut seen_variants,
-                            );
-                            writeln!(result, "    /// Present in the image defaults, but not described by the header.\n    {variant} = {value:#x},").unwrap();
-                        }
-                        result.push_str("}\n\n");
-                        enums += 1;
+                        writeln!(
+                            validations,
+                            "        if bytes[{:#x}] > 1 {{ return Err(UpdError::InvalidField {{ name: {name:?}, offset: {:#x}, value: u64::from(bytes[{:#x}]) }}); }}",
+                            f.offset, f.offset, f.offset
+                        )
+                        .unwrap();
                     }
+                } else if f.closed_enum && defaults_covered(f, defaults, &choices) {
+                    ty = unique(
+                        format!("{}{}", rust_record, pascal(&f.item.name)),
+                        f.offset as u64,
+                        &mut seen_types,
+                    );
+                    writeln!(result, "#[repr({})]\n#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]\npub enum {ty} {{", f.rust).unwrap();
+                    let mut seen_variants = BTreeSet::new();
+                    let mut valid_values = Vec::new();
+                    for (value, label) in choices {
+                        valid_values.push(format!("{value:#x}"));
+                        let variant = unique(choice_name(&label), value, &mut seen_variants);
+                        writeln!(
+                            result,
+                            "    #[doc = {label:?}]\n    {variant} = {value:#x},"
+                        )
+                        .unwrap();
+                    }
+                    result.push_str("}\n\n");
+                    writeln!(
+                        validations,
+                        "        let val = {}::from_le_bytes(bytes[{:#x}..{:#x}].try_into().unwrap());\n        if !matches!(val, {}) {{ return Err(UpdError::InvalidField {{ name: {name:?}, offset: {:#x}, value: u64::from(val) }}); }}",
+                        f.rust,
+                        f.offset,
+                        f.offset + f.width,
+                        valid_values.join(" | "),
+                        f.offset
+                    )
+                    .unwrap();
+                    enums += 1;
                 } else {
-                    writeln!(layout, "    /// Kept as an integer: documented choices do not cover the pinned default or width.").unwrap();
+                    ty = unique(
+                        format!("{}{}", rust_record, pascal(&f.item.name)),
+                        f.offset as u64,
+                        &mut seen_types,
+                    );
+                    render_open_enum(&mut result, &ty, f.rust, choices);
+                    enums += 1;
                 }
             }
         }
@@ -295,8 +350,22 @@ pub(crate) fn render(
     }
     result.push_str(&layout);
     result.push_str("}\n\n");
-    writeln!(result, "impl {rust_record} {{\n    pub const SIZE: usize = {:#x};\n    pub const SIGNATURE: [u8; 8] = {signature:?};", defaults.len()).unwrap();
-    result.push_str("\n    /// Check the signature and enum encodings before borrowing the UPD.\n    pub fn from_upd_bytes(bytes: &mut [u8]) -> Option<&mut Self> {\n        if !bytes.starts_with(&Self::SIGNATURE) { return None; }\n        Self::try_mut_from_bytes(bytes).ok()\n    }\n}\n\n");
+    writeln!(
+        result,
+        "impl {rust_record} {{\n    pub const SIZE: usize = {:#x};\n    pub const SIGNATURE: [u8; 8] = {signature:?};\n    pub const IMAGE_ID: [u8; 8] = {:?};\n    pub const IMAGE_REVISION: u32 = {:#x};\n    pub const EXTENDED_IMAGE_REVISION: u16 = {:#x};\n    pub const SPEC_VERSION: u8 = {:#x};\n    pub const X64: bool = {};",
+        defaults.len(),
+        c.image_id,
+        c.revision,
+        c.extended_revision,
+        c.spec,
+        c.x64
+    )
+    .unwrap();
+    writeln!(
+        result,
+        "\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UpdError> {{\n        if bytes.len() != Self::SIZE {{\n            return Err(UpdError::BadSize {{ expected: Self::SIZE, actual: bytes.len() }});\n        }}\n        if !bytes.starts_with(&Self::SIGNATURE) {{\n            return Err(UpdError::BadSignature);\n        }}\n{validations}        Ok(())\n    }}\n\n    /// Check the signature, length, and closed field encodings before borrowing the UPD.\n    pub fn from_upd_bytes(bytes: &mut [u8]) -> Result<&mut Self, UpdError> {{\n        Self::validate_bytes(bytes)?;\n        Ok(Self::try_mut_from_bytes(bytes).expect(\"validated UPD bytes\"))\n    }}\n\n    /// Verify `FSP_INFO_HEADER` identity and revision before borrowing the UPD.\n    pub fn from_fsp_header(\n        bytes: &mut [u8],\n        image_id: [u8; 8],\n        image_revision: u32,\n        extended_image_revision: u16,\n    ) -> Result<&mut Self, UpdError> {{\n        if image_id != Self::IMAGE_ID\n            || image_revision != Self::IMAGE_REVISION\n            || extended_image_revision != Self::EXTENDED_IMAGE_REVISION\n        {{\n            return Err(UpdError::ImageMismatch {{\n                actual_id: image_id,\n                actual_revision: image_revision,\n                actual_extended_revision: extended_image_revision,\n            }});\n        }}\n        Self::from_upd_bytes(bytes)\n    }}\n\n    /// Validate and copy the UPD defaults into an owned struct.\n    pub fn read_defaults(bytes: &[u8]) -> Result<Self, UpdError> {{\n        Self::validate_bytes(bytes)?;\n        Ok(Self::try_read_from_bytes(bytes).expect(\"validated UPD bytes\"))\n    }}\n}}\n",
+    )
+    .unwrap();
     writeln!(result, "const _: () = {{\n    assert!(::core::mem::size_of::<{rust_record}>() == {rust_record}::SIZE);\n{assertions}}};").unwrap();
     (result, enums)
 }
@@ -325,14 +394,24 @@ mod tests {
         assert_eq!(choice_name("<1.5Gbps"), "Below1Point5Gbps");
         assert_eq!(choice_name(">4Gbps"), "Above4Gbps");
         assert_eq!(choice_name("Auto(Default)"), "Auto");
+        assert_eq!(choice_name("0.5%"), "Pct0Point5");
+        assert_eq!(const_name("512 Bytes"), "BYTES512");
+        assert_eq!(const_name("<2.5Gbps"), "BELOW2_POINT5_GBPS");
         assert_eq!(snake("Type"), "field_type");
-        assert!(is_bool_choices(&[
-            (0, "Disable (Default)".into()),
-            (1, "Enable".into()),
-        ]));
-        assert!(!is_bool_choices(&[
-            (0, "Initialize".into()),
-            (1, "Skip".into()),
-        ]));
+        assert!(is_bool_choices(
+            &[(0, "Disable (Default)".into()), (1, "Enable".into())],
+            false
+        ));
+        assert!(is_bool_choices(
+            &[
+                (0, "Disable/FLASE (Igd VT-d)".into()),
+                (1, "Enable/TRUE (Igd VT-d)".into()),
+            ],
+            true
+        ));
+        assert!(!is_bool_choices(
+            &[(0, "Initialize".into()), (1, "Skip".into())],
+            false
+        ));
     }
 }

@@ -152,7 +152,7 @@ fn check_compiled(work: &Path, unique: BTreeMap<String, Vec<PathBuf>>) {
         let ty = fs::read_to_string(dir.join("record")).unwrap();
         let mut source = format!("#![no_std]\nextern crate std;\nmod upd {{\n{rust}\n}}\n#[test]\nfn real_defaults_roundtrip() {{\n");
         for path in cases {
-            source.push_str(&format!("{{ let before = include_bytes!({path:?}); let mut bytes = std::vec::Vec::from(&before[..]);\nassert!(upd::{ty}::from_upd_bytes(&mut bytes).is_some());\nassert_eq!(&bytes[..], &before[..]);\n"));
+            source.push_str(&format!("{{ let before = include_bytes!({path:?}); let mut bytes = std::vec::Vec::from(&before[..]);\nassert!(upd::{ty}::from_upd_bytes(&mut bytes).is_ok());\nassert!(upd::{ty}::read_defaults(&before[..]).is_ok());\nassert_eq!(&bytes[..], &before[..]);\n"));
             if rust.contains("pub struct FspmUpdPreBootDmaMask(u8);")
                 && rust.contains("const IOMMU_DURING_BOOT = 1 << 0;")
                 && rust.contains("const IOMMU_WHEN_TRANSFER_CONTROL_TO_OS = 1 << 1;")
@@ -179,22 +179,22 @@ fn check_compiled(work: &Path, unique: BTreeMap<String, Vec<PathBuf>>) {
             }
             if rust.contains("pub ipu_lane_used: [FspmUpdIpuLaneUsed; 8],")
                 && rust.contains("pub csi_speed: [FspmUpdCsiSpeed; 8],")
-                && rust.contains("Undocumented0x00 = 0x0,")
-                && rust.contains("Below2Point5Gbps = 0x4,")
+                && rust.contains("pub const BELOW2_POINT5_GBPS: Self = Self(0x4);")
             {
                 source.push_str("let mut csi_bytes = std::vec::Vec::from(&before[..]);\n\
                     let lanes = core::mem::offset_of!(upd::FspmUpd, ipu_lane_used);\n\
                     let speed = core::mem::offset_of!(upd::FspmUpd, csi_speed);\n\
                     let view = upd::FspmUpd::from_upd_bytes(&mut csi_bytes).unwrap();\n\
                     view.ipu_lane_used[1] = upd::FspmUpdIpuLaneUsed::X4;\n\
-                    view.csi_speed[1] = upd::FspmUpdCsiSpeed::Below2Point5Gbps;\n\
+                    view.csi_speed[1] = upd::FspmUpdCsiSpeed::BELOW2_POINT5_GBPS;\n\
                     let mut expected = std::vec::Vec::from(&before[..]);\n\
                     expected[lanes + 1] = 4; expected[speed + 1] = 4;\n\
                     assert_eq!(csi_bytes, expected);\n\
-                    csi_bytes[lanes + 7] = 0xff;\n\
-                    assert!(upd::FspmUpd::from_upd_bytes(&mut csi_bytes).is_none());\n");
+                    let dq = core::mem::offset_of!(upd::FspmUpd, dq_pins_interleaved);\n\
+                    csi_bytes[dq] = 0xff;\n\
+                    assert_eq!(upd::FspmUpd::from_upd_bytes(&mut csi_bytes).err(), Some(upd::UpdError::InvalidField { name: \"dq_pins_interleaved\", offset: dq, value: 0xff }));\n");
             }
-            source.push_str(&format!("bytes[0] ^= 0xff; assert!(upd::{ty}::from_upd_bytes(&mut bytes).is_none()); }}\n"));
+            source.push_str(&format!("bytes[0] ^= 0xff; assert_eq!(upd::{ty}::from_upd_bytes(&mut bytes).err(), Some(upd::UpdError::BadSignature)); }}\n"));
         }
         source.push_str("}\n");
         fs::write(dir.join("src.rs"), source).unwrap();

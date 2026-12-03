@@ -82,6 +82,7 @@ pub struct Component<'a> {
     pub kind: Kind,
     pub image_id: [u8; 8],
     pub revision: u32,
+    pub extended_revision: u16,
     pub spec: u8,
     pub x64: bool,
     pub component_offset: usize,
@@ -183,10 +184,16 @@ pub fn components(image: &[u8]) -> Result<Vec<Component<'_>>> {
                     let defaults = defaults.ok_or_else(|| {
                         Error::new(format!("invalid {kind:?} CfgRegion at {at:#x}"))
                     })?;
+                    let extended_revision = if h[0xb] >= 6 && h.len() >= 0x4e {
+                        u16_at(h, 0x4c).unwrap()
+                    } else {
+                        0
+                    };
                     out.push(Component {
                         kind,
                         image_id: h[0x10..0x18].try_into().unwrap(),
                         revision: u32_at(h, 0xc).unwrap(),
+                        extended_revision,
                         spec,
                         x64: attributes & 4 != 0 && h[0xb] >= 7,
                         component_offset: at,

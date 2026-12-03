@@ -51,6 +51,7 @@ struct Field {
     item: Member,
     c_path: String,
     explicit_choices: Vec<(u64, String)>,
+    closed_enum: bool,
     offset: usize,
     rust: &'static str,
     width: usize,
@@ -232,6 +233,7 @@ impl Layout<'_> {
                     pointer: false,
                 },
                 c_path: format!("{path}.{name}"),
+                closed_enum: !explicit_choices.is_empty(),
                 explicit_choices,
                 offset: offset + relative,
                 rust,
@@ -283,6 +285,7 @@ impl Layout<'_> {
                         item: m.clone(),
                         c_path,
                         explicit_choices: Vec::new(),
+                        closed_enum: false,
                         offset,
                         rust,
                         width,
@@ -377,7 +380,7 @@ pub fn generate(c: &Component<'_>, header_path: &Path, options: Options) -> Resu
             return Err(Error::new(format!("field {} exceeds UPD", field.item.name)));
         }
     }
-    let (mut rust, enums) = emit::render(c.kind, signature, defaults, &layout.fields, options);
+    let (mut rust, enums) = emit::render(c, signature, defaults, &layout.fields, options);
     if let Some(notice) = header::notice(&source) {
         rust.insert_str(0, &notice);
     }
@@ -468,6 +471,7 @@ pub fn generate_legacy_bsf(
                     },
                     c_path: String::new(),
                     explicit_choices: choices.to_vec(),
+                    closed_enum: false,
                     offset: e.offset,
                     rust,
                     width,
@@ -475,7 +479,7 @@ pub fn generate_legacy_bsf(
                 }
             })
             .collect();
-        let (mut rust, enums) = emit::render(c.kind, r.signature, defaults, &fields, options);
+        let (mut rust, enums) = emit::render(c, r.signature, defaults, &fields, options);
         if let Some(notice) = header::notice(&source) {
             rust.insert_str(0, &notice);
         }
