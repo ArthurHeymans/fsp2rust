@@ -1,0 +1,18 @@
+[package]
+name = "fsp2rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Generate typed Rust views of Intel FSP UPD configuration records"
+repository = "https://github.com/ArthurHeymans/fsp2rust"
+readme = "README.md"
+keywords = ["firmware", "fsp", "intel", "codegen", "zerocopy"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+regex = "1.12"
+
+[dev-dependencies]
+bitflags = { version = "2", default-features = false }
+zerocopy = { version = "0.8.40", features = ["derive"] }
