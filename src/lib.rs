@@ -8,6 +8,7 @@ mod header;
 pub use binary::{Component, Kind, components};
 use header::{Member, Records, opaque, scalar};
 use std::{
+    collections::BTreeSet,
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -231,6 +232,7 @@ impl Layout<'_> {
                     array: false,
                     doc: vec![doc.into()],
                     pointer: false,
+                    bits: false,
                 },
                 c_path: format!("{path}.{name}"),
                 closed_enum: !explicit_choices.is_empty(),
@@ -265,7 +267,9 @@ impl Layout<'_> {
                 continue;
             };
             let c_path = format!("{prefix}{}", m.name);
-            let primitive = if m.pointer {
+            let primitive = if m.bits {
+                None
+            } else if m.pointer {
                 Some((
                     if self.ptr_width == 8 { "u64" } else { "u32" },
                     self.ptr_width,
@@ -292,7 +296,10 @@ impl Layout<'_> {
                         count,
                     });
                 }
-            } else if self.records.contains_key(&m.c_type) && m.count == Some(1) && !opaque(&m.name)
+            } else if !m.bits
+                && self.records.get(&m.c_type).is_some()
+                && m.count == Some(1)
+                && !opaque(&m.name)
             {
                 let member = if m.array {
                     format!("{c_path}[0].")
@@ -381,6 +388,29 @@ pub fn generate(c: &Component<'_>, header_path: &Path, options: Options) -> Resu
         }
     }
     let (mut rust, enums) = emit::render(c, signature, defaults, &layout.fields, options);
+    let pointees: BTreeSet<_> = layout
+        .fields
+        .iter()
+        .filter(|f| f.item.pointer && records.get(&f.item.c_type).is_some())
+        .map(|f| f.item.c_type.as_str())
+        .collect();
+    for name in pointees {
+        let mut entry = Layout {
+            records: &records,
+            defaults: &[],
+            ptr_width: layout.ptr_width,
+            fields: Vec::new(),
+            warnings: Vec::new(),
+        };
+        match entry.record(name, 0, 0, "")? {
+            Some(size) if entry.warnings.is_empty() => {
+                rust.push_str(&emit::table_entry(name, size, &entry.fields));
+            }
+            _ => layout
+                .warnings
+                .push(format!("{name}: table entry has unsupported members")),
+        }
+    }
     if let Some(notice) = header::notice(&source) {
         rust.insert_str(0, &notice);
     }
@@ -468,6 +498,7 @@ pub fn generate_legacy_bsf(
                         array: count != 1,
                         doc: Vec::new(),
                         pointer: false,
+                        bits: false,
                     },
                     c_path: String::new(),
                     explicit_choices: choices.to_vec(),

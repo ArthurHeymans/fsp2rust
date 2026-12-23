@@ -12,6 +12,7 @@ Instead of raw byte offsets or untyped integer dumps, `fsp2rust` turns Intel's U
 - **Open typed newtypes (`pub struct Foo(pub u*)` with named `pub const`s, and arrays `[Foo; N]`)** for documented choice lists, so callers get typed constants without locking out undocumented or SKU-specific raw values.
 - **Closed enums (`#[repr(u*)]`)** for standardized UEFI PI fields such as `ArchBootMode` in `FSPM_ARCH_UPD` / `FSPM_ARCH2_UPD`.
 - **Typed bitmasks ([`bitflags`](https://crates.io/crates/bitflags))** for documented `BITn` masks, preserving any undocumented or reserved bits on update.
+- **Table entries** for the structs that pointer fields refer to (for example the IIO bifurcation table), as plain data the bootloader fills in.
 - **Fixed-width integers** for numeric and address fields, and private `_opaque_*` byte arrays for reserved/padding regions.
 - **FSP identity metadata & validation**: emits `IMAGE_ID`, `IMAGE_REVISION`, `EXTENDED_IMAGE_REVISION`, `SPEC_VERSION`, `X64`, `SIGNATURE`, and `SIZE`, with structured `UpdError` diagnostics and `from_fsp_header` / `read_defaults` constructors.
 - **Documentation & layout checks**: original Intel comments are kept as Rust doc comments, alongside Rust `size_of`/`offset_of!` self-checks and optional `--emit-c-check` C `_Static_assert` verification against Intel's headers.

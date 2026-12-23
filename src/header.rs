@@ -8,10 +8,23 @@ static RECORD: LazyLock<Regex> = LazyLock::new(|| {
     r"(?ms)^[ \t]*typedef[ \t]+struct(?:[ \t]+\w+)?[ \t\r\n]*\{(.*?)^[ \t]*\}[ \t]*(\w+)[ \t]*;"
 ).unwrap()
 });
+// A doc comment is optional: hand-maintained headers leave padding and the
+// members of small nested records undocumented. The comment pattern cannot run
+// past its own terminator, or an unsupported member would lend its text to the
+// next one.
 static MEMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)/\*\*(.*?)\*/\s*([A-Za-z_]\w*)(\s*\*)?\s+(\w+)\s*(?:\[\s*(\w+)\s*\])?\s*;")
-        .unwrap()
+    Regex::new(
+        r"(?x)
+        (?:/\*\*(?P<doc>(?:[^*]|\*+[^*/])*)\*+/\s*)?
+        \b(?:PTR_32B\(\s*(?P<pointee>\w+)\s*\)|(?P<type>[A-Za-z_]\w*)(?P<star>\s*\*)?)
+        \s*\b(?P<name>[A-Za-z_]\w*)\s*
+        (?:\[\s*(?P<count>\w+)\s*\]|(?P<bits>:\s*\w+))?\s*;",
+    )
+    .unwrap()
 });
+/// Comments that document nothing: `//`, `///<` and plain `/* */`.
+static PLAIN_COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"//[^\n]*|/\*(?:[^*]|\*+[^*/])*\*+/").unwrap());
 static OFFSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Offset\s+(0x[0-9a-f]+)\b").unwrap());
 // Choice clauses can appear at the start of a line or inline after punctuation
@@ -67,6 +80,8 @@ pub(crate) struct Member {
     pub array: bool,
     pub doc: Vec<String>,
     pub pointer: bool,
+    /// A bit-field, whose placement within its storage unit is not modeled.
+    pub bits: bool,
 }
 
 impl Member {
@@ -238,7 +253,19 @@ impl Member {
     }
 }
 
-pub(crate) type Records = BTreeMap<String, Vec<Member>>;
+#[derive(Debug, Default)]
+pub(crate) struct Records(BTreeMap<String, Vec<Member>>);
+
+impl Records {
+    /// Intel spells the configuration records both `FSP_M_CONFIG` and
+    /// `FSPM_CONFIG`; a header may declare one and use the other.
+    pub fn get(&self, name: &str) -> Option<&Vec<Member>> {
+        self.0.get(name).or_else(|| {
+            let component = name.strip_prefix("FSP_")?.strip_suffix("_CONFIG")?;
+            self.0.get(&format!("FSP{component}_CONFIG"))
+        })
+    }
+}
 
 pub(crate) fn number(s: &str) -> Option<u64> {
     if let Some(digits) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -277,13 +304,22 @@ pub(crate) fn parse(text: &str, includes: &str) -> Records {
             ))
         })
         .collect();
-    RECORD
+    let records = RECORD
         .captures_iter(text)
         .map(|r| {
+            let body = PLAIN_COMMENT.replace_all(&r[1], |c: &regex::Captures<'_>| {
+                if c[0].starts_with("/**") {
+                    c[0].to_owned()
+                } else {
+                    String::new()
+                }
+            });
             let members = MEMBER
-                .captures_iter(r.get(1).unwrap().as_str())
+                .captures_iter(&body)
                 .map(|m| {
-                    let mut doc: Vec<_> = m[1]
+                    let mut doc: Vec<_> = m
+                        .name("doc")
+                        .map_or("", |doc| doc.as_str())
                         .lines()
                         .map(|line| line.trim().trim_start_matches('*').trim())
                         .filter(|s| !s.is_empty())
@@ -305,26 +341,31 @@ pub(crate) fn parse(text: &str, includes: &str) -> Records {
                             doc.remove(0);
                         }
                     }
-                    let count = m.get(5).map_or(Some(1), |c| {
+                    let count = m.name("count").map_or(Some(1), |c| {
                         let c = c.as_str();
                         number(c)
                             .and_then(|n| usize::try_from(n).ok())
                             .or_else(|| constants.get(c).copied())
                     });
                     Member {
-                        name: m[4].to_owned(),
-                        c_type: m[2].to_owned(),
+                        name: m["name"].to_owned(),
+                        c_type: m
+                            .name("pointee")
+                            .or_else(|| m.name("type"))
+                            .map_or_else(String::new, |ty| ty.as_str().to_owned()),
                         offset,
                         count,
-                        array: m.get(5).is_some(),
+                        array: m.name("count").is_some(),
                         doc,
-                        pointer: m.get(3).is_some(),
+                        pointer: m.name("pointee").or_else(|| m.name("star")).is_some(),
+                        bits: m.name("bits").is_some(),
                     }
                 })
                 .collect();
             (r[2].to_owned(), members)
         })
-        .collect()
+        .collect();
+    Records(records)
 }
 
 pub(crate) fn scalar(c_type: &str) -> Option<(&'static str, usize)> {
@@ -370,6 +411,7 @@ mod tests {
             count: Some(1),
             array: false,
             pointer: false,
+            bits: false,
             doc: vec![
                 "BIT0: Enable IOMMU during boot, BIT1: Enable IOMMU when transfer control to OS"
                     .into(),
@@ -442,11 +484,26 @@ mod tests {
         }
     }
 
+    /// The member shapes of coreboot's Skylake-SP `FspmUpd.h`.
+    #[test]
+    fn undocumented_and_pointer_members_are_parsed() {
+        let src = "typedef struct {\n\tPTR_32B(ENTRY) TablePtr;\n\tUINT16 Entries; /* count */\n} TABLE;\ntypedef struct {\n/** Offset 0x0040 - Mode\n**/\n UINT32 Mode : 4;\n UINT8 reserved1[3]; ///< pad\n TABLE Table;\n} FSPM_CONFIG;";
+        let r = parse(src, "");
+        let table = r.get("TABLE").unwrap();
+        assert!(table[0].pointer && table[0].c_type == "ENTRY");
+        assert_eq!(table[1].name, "Entries");
+        let config = r.get("FSP_M_CONFIG").unwrap();
+        assert!(config[0].bits && config[0].offset == Some(0x40));
+        assert_eq!(config[1].count, Some(3));
+        assert!(config[1].doc.is_empty());
+        assert_eq!(config[2].c_type, "TABLE");
+    }
+
     #[test]
     fn comments_are_options_and_declarations_are_types() {
         let src = "typedef struct {\n/** Offset 0x0048 - SPD Data Length\n 0x100:256 Bytes, 0x200:512 Bytes, 0x400:1024 Bytes\n**/\n UINT16 MemorySpdDataLen;\n/** Offset 0x004a\n 0: Initialize; <b>1: Skip</b>\n $EN_DIS\n**/\n UINT8 SkipMpInit;\n/** Offset 0x004b */\n UINT16 RcompTarget[5];\n} FSP_M_CONFIG;";
         let r = parse(src, "");
-        let fields = &r["FSP_M_CONFIG"];
+        let fields = r.get("FSP_M_CONFIG").unwrap();
         assert_eq!(fields[0].offset, Some(0x48));
         assert_eq!(fields[0].choices()[1], (512, "512 Bytes".into()));
         assert_eq!(fields[1].choices()[1], (1, "Skip".into()));

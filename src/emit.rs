@@ -1,5 +1,9 @@
 use crate::{Component, Field, Kind, Options};
-use std::{collections::BTreeSet, fmt::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    path::Path,
+};
 
 pub(crate) fn c_check(c: &Component<'_>, header: &Path, size: usize, fields: &[Field]) -> String {
     let mut out = format!(
@@ -217,6 +221,74 @@ fn render_flags(result: &mut String, ty: &str, backing: &str, flags: Vec<(u32, S
     result.push_str("    }\n}\n\n");
 }
 
+/// Members of nested records may share a name (`NumberOfEntries`); those take
+/// the name of the record member that holds them as a prefix.
+fn field_names(fields: &[Field]) -> Vec<String> {
+    let mut uses = BTreeMap::<String, usize>::new();
+    for f in fields {
+        *uses.entry(snake(&f.item.name)).or_default() += 1;
+    }
+    fields
+        .iter()
+        .map(|f| {
+            let name = snake(&f.item.name);
+            let mut path = f.c_path.rsplit('.').skip(1);
+            match (path.next(), path.next()) {
+                (Some(parent), Some(_)) if uses[&name] > 1 => {
+                    format!("{}_{name}", snake(parent))
+                }
+                _ => name,
+            }
+        })
+        .collect()
+}
+
+/// One entry of a table an UPD points at. The bootloader builds these, so the
+/// view is plain old data without defaults to validate.
+pub(crate) fn table_entry(name: &str, size: usize, fields: &[Field]) -> String {
+    let ty = pascal(name);
+    let mut layout = String::new();
+    let mut assertions = String::new();
+    let mut edge = 0;
+    for (f, field) in fields.iter().zip(field_names(fields)) {
+        if edge < f.offset {
+            writeln!(
+                layout,
+                "    pub _opaque_{edge:04x}: [u8; {:#x}],",
+                f.offset - edge
+            )
+            .unwrap();
+        }
+        for doc in &f.item.doc {
+            writeln!(layout, "    #[doc = {doc:?}]").unwrap();
+        }
+        let rust = if f.item.array {
+            format!("[{}; {}]", f.rust, f.count)
+        } else {
+            f.rust.to_owned()
+        };
+        writeln!(layout, "    pub {field}: {rust},").unwrap();
+        writeln!(
+            assertions,
+            "    assert!(::core::mem::offset_of!({ty}, {field}) == {:#x});",
+            f.offset
+        )
+        .unwrap();
+        edge = f.offset + f.width * f.count;
+    }
+    if edge < size {
+        writeln!(
+            layout,
+            "    pub _opaque_{edge:04x}: [u8; {:#x}],",
+            size - edge
+        )
+        .unwrap();
+    }
+    format!(
+        "\n/// Entry of a table passed to the FSP by address (`{name}`).\n#[repr(C, packed)]\n#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, zerocopy::FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]\npub struct {ty} {{\n{layout}}}\n\nconst _: () = {{\n    assert!(::core::mem::size_of::<{ty}>() == {size:#x});\n{assertions}}};\n"
+    )
+}
+
 pub(crate) fn render(
     c: &Component<'_>,
     signature: [u8; 8],
@@ -242,8 +314,8 @@ pub(crate) fn render(
     let mut seen_types = BTreeSet::new();
     let mut enums = 0;
     let mut edge = 0;
-    for f in fields {
-        let name = unique(snake(&f.item.name), f.offset as u64, &mut seen_names);
+    for (f, name) in fields.iter().zip(field_names(fields)) {
+        let name = unique(name, f.offset as u64, &mut seen_names);
         if edge < f.offset {
             writeln!(
                 layout,
