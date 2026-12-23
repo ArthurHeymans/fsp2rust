@@ -8,9 +8,18 @@ static RECORD: LazyLock<Regex> = LazyLock::new(|| {
     r"(?ms)^[ \t]*typedef[ \t]+struct(?:[ \t]+\w+)?[ \t\r\n]*\{(.*?)^[ \t]*\}[ \t]*(\w+)[ \t]*;"
 ).unwrap()
 });
-static MEMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)/\*\*(.*?)\*/\s*([A-Za-z_]\w*)(\s*\*)?\s+(\w+)\s*(?:\[\s*(\w+)\s*\])?\s*;")
+/// Splits a record body into statements: a doc comment, another comment or `;`.
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"/\*\*(?P<doc>(?:[^*]|\*+[^*/])*)\*+/|//[^\n]*|/\*(?:[^*]|\*+[^*/])*\*+/|;")
         .unwrap()
+});
+static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)^\s*
+        (?:PTR_32B\(\s*(?P<pointee>\w+)\s*\)|(?P<type>[A-Za-z_]\w*)(?P<star>\s*\*)?)
+        \s*\b(?P<name>[A-Za-z_]\w*)\s*(?:\[\s*(?P<count>\w+)\s*\])?\s*$",
+    )
+    .unwrap()
 });
 static OFFSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^Offset\s+(0x[0-9a-f]+)\b").unwrap());
@@ -54,11 +63,10 @@ static BIT_VALUE_LABEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:0x[0-9a-fA-F]+|[0-9]+)\s*\(").unwrap());
 static SIGNATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*#define\s+(\w+SIGNATURE)\s+(0x[0-9a-f]+)\b").unwrap());
-static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[ \t]*#define[ \t]+(\w+)[ \t]+(0x[0-9a-f]+|[0-9]+)\b").unwrap()
-});
+static DEFINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#define[ \t]+(\w+)\b(.*)$").unwrap());
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Member {
     pub name: String,
     pub c_type: String,
@@ -66,7 +74,20 @@ pub(crate) struct Member {
     pub count: Option<usize>,
     pub array: bool,
     pub doc: Vec<String>,
-    pub pointer: bool,
+    pub form: Form,
+}
+
+/// How a member is declared, which decides its width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Form {
+    Value,
+    /// A C pointer, as wide as the image's architecture.
+    Pointer,
+    /// `PTR_32B(type)`: 32 bits wide for every architecture.
+    Pointer32,
+    /// Not understood (bit-field, union, qualifier, ...). Its size is unknown,
+    /// so nothing after it has an offset unless the header states one.
+    Unsupported,
 }
 
 impl Member {
@@ -238,7 +259,27 @@ impl Member {
     }
 }
 
-pub(crate) type Records = BTreeMap<String, Vec<Member>>;
+#[derive(Debug, Default)]
+pub(crate) struct Records(BTreeMap<String, Vec<Member>>);
+
+impl Records {
+    pub fn get(&self, name: &str) -> Option<&Vec<Member>> {
+        self.0.get(&canonical(name))
+    }
+}
+
+/// Intel spells the configuration records both `FSP_M_CONFIG` and
+/// `FSPM_CONFIG`; a header may declare one and use the other.
+fn canonical(name: &str) -> String {
+    name.strip_prefix("FSP_")
+        .filter(|rest| {
+            matches!(
+                *rest,
+                "T_CONFIG" | "M_CONFIG" | "S_CONFIG" | "I_CONFIG" | "O_CONFIG"
+            )
+        })
+        .map_or_else(|| name.to_owned(), |rest| format!("FSP{rest}"))
+}
 
 pub(crate) fn number(s: &str) -> Option<u64> {
     if let Some(digits) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -266,65 +307,137 @@ pub(crate) fn signatures(source: &str) -> BTreeMap<String, [u8; 8]> {
         .collect()
 }
 
-pub(crate) fn parse(text: &str, includes: &str) -> Records {
-    let constants: BTreeMap<_, _> = CONSTANT
-        .captures_iter(text)
-        .chain(CONSTANT.captures_iter(includes))
-        .filter_map(|m| {
-            Some((
-                m.get(1)?.as_str(),
-                usize::try_from(number(m.get(2)?.as_str())?).ok()?,
-            ))
-        })
+/// The statements of a record body, each with the doc comments before it.
+fn statements(body: &str) -> Vec<(String, Vec<&str>)> {
+    let mut found = Vec::new();
+    let (mut declaration, mut docs, mut last) = (String::new(), Vec::new(), 0);
+    for token in TOKEN.captures_iter(body) {
+        let whole = token.get(0).unwrap();
+        declaration.push_str(&body[last..whole.start()]);
+        last = whole.end();
+        if whole.as_str() == ";" {
+            found.push((std::mem::take(&mut declaration), std::mem::take(&mut docs)));
+            continue;
+        }
+        if let Some(text) = token.name("doc") {
+            // `/**<` documents the member before it.
+            if declaration.trim().is_empty() && !text.as_str().starts_with('<') {
+                docs.push(text.as_str());
+            }
+        }
+        declaration.push(' ');
+    }
+    declaration.push_str(&body[last..]);
+    found.push((declaration, docs));
+    found.retain(|(declaration, _)| !declaration.trim().is_empty());
+    found
+}
+
+/// The documented offset and the remaining lines of a doc comment.
+fn document(text: &str) -> (Option<usize>, Vec<String>) {
+    let mut doc: Vec<_> = text
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*').trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect();
-    RECORD
+    let offset = doc
+        .first()
+        .and_then(|d| OFFSET.captures(d))
+        .and_then(|v| usize::try_from(number(&v[1])?).ok());
+    if doc
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("N/A") || OFFSET.is_match(s))
+    {
+        if let Some(title) = doc[0].split_once(" - ").map(|(_, title)| title.to_owned()) {
+            doc[0] = title;
+        } else {
+            doc.remove(0);
+        }
+    }
+    (offset, doc)
+}
+
+fn unsupported(declaration: &str, offset: Option<usize>, doc: Vec<String>) -> Member {
+    Member {
+        name: declaration.split_whitespace().collect::<Vec<_>>().join(" "),
+        c_type: String::new(),
+        offset,
+        count: None,
+        array: false,
+        doc,
+        form: Form::Unsupported,
+    }
+}
+
+fn member(declaration: &str, docs: &[&str], constants: &BTreeMap<&str, Option<usize>>) -> Member {
+    let (offsets, docs): (Vec<_>, Vec<_>) = docs.iter().map(|doc| document(doc)).unzip();
+    let doc = docs.concat();
+    let mut offsets = offsets.into_iter().flatten();
+    let offset = offsets.next();
+    if offsets.any(|other| Some(other) != offset) {
+        let conflict = format!("{} (conflicting offsets)", declaration.trim());
+        return unsupported(&conflict, None, doc);
+    }
+    let Some(m) = DECLARATION.captures(declaration) else {
+        return unsupported(declaration, offset, doc);
+    };
+    let (c_type, form) = match (m.name("pointee"), m.name("star")) {
+        (Some(pointee), _) => (pointee.as_str(), Form::Pointer32),
+        (None, Some(_)) => (&m["type"], Form::Pointer),
+        (None, None) => (&m["type"], Form::Value),
+    };
+    Member {
+        name: m["name"].to_owned(),
+        c_type: c_type.to_owned(),
+        offset,
+        count: m.name("count").map_or(Some(1), |c| {
+            number(c.as_str())
+                .and_then(|n| usize::try_from(n).ok())
+                .or_else(|| constants.get(c.as_str()).copied().flatten())
+        }),
+        array: m.name("count").is_some(),
+        doc,
+        form,
+    }
+}
+
+pub(crate) fn parse(text: &str, includes: &str) -> Records {
+    // `#if` is not evaluated: a name defined twice with different values has none.
+    let mut constants = BTreeMap::new();
+    for m in DEFINE
         .captures_iter(text)
-        .map(|r| {
-            let members = MEMBER
-                .captures_iter(r.get(1).unwrap().as_str())
-                .map(|m| {
-                    let mut doc: Vec<_> = m[1]
-                        .lines()
-                        .map(|line| line.trim().trim_start_matches('*').trim())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    let offset = doc
-                        .first()
-                        .and_then(|d| OFFSET.captures(d))
-                        .and_then(|v| usize::try_from(number(&v[1])?).ok());
-                    if doc
-                        .first()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("N/A") || OFFSET.is_match(s))
-                    {
-                        if let Some(title) =
-                            doc[0].split_once(" - ").map(|(_, title)| title.to_owned())
-                        {
-                            doc[0] = title;
-                        } else {
-                            doc.remove(0);
-                        }
-                    }
-                    let count = m.get(5).map_or(Some(1), |c| {
-                        let c = c.as_str();
-                        number(c)
-                            .and_then(|n| usize::try_from(n).ok())
-                            .or_else(|| constants.get(c).copied())
-                    });
-                    Member {
-                        name: m[4].to_owned(),
-                        c_type: m[2].to_owned(),
-                        offset,
-                        count,
-                        array: m.get(5).is_some(),
-                        doc,
-                        pointer: m.get(3).is_some(),
-                    }
-                })
-                .collect();
-            (r[2].to_owned(), members)
-        })
-        .collect()
+        .chain(DEFINE.captures_iter(includes))
+    {
+        let value = m.get(2).unwrap().as_str();
+        let value = value.split("//").next().unwrap();
+        let value = value.split("/*").next().unwrap().trim();
+        let value = number(value).and_then(|n| usize::try_from(n).ok());
+        constants
+            .entry(m.get(1).unwrap().as_str())
+            .and_modify(|known| {
+                if *known != value {
+                    *known = None;
+                }
+            })
+            .or_insert(value);
+    }
+    let mut records = BTreeMap::new();
+    for r in RECORD.captures_iter(text) {
+        let members: Vec<_> = statements(r.get(1).unwrap().as_str())
+            .iter()
+            .map(|(declaration, docs)| member(declaration, docs, &constants))
+            .collect();
+        records
+            .entry(canonical(&r[2]))
+            .and_modify(|known| {
+                if *known != members {
+                    *known = vec![unsupported("conflicting declarations", None, Vec::new())];
+                }
+            })
+            .or_insert(members);
+    }
+    Records(records)
 }
 
 pub(crate) fn scalar(c_type: &str) -> Option<(&'static str, usize)> {
@@ -369,7 +482,7 @@ mod tests {
             offset: Some(0),
             count: Some(1),
             array: false,
-            pointer: false,
+            form: Form::Value,
             doc: vec![
                 "BIT0: Enable IOMMU during boot, BIT1: Enable IOMMU when transfer control to OS"
                     .into(),
@@ -442,11 +555,33 @@ mod tests {
         }
     }
 
+    /// A member that vanished would move every undocumented one after it.
+    #[test]
+    fn declarations_not_understood_are_kept_as_unsupported() {
+        for declaration in [
+            "UINT8 B, C;",
+            "UINT8 B[1 + 1];",
+            "UINT32 B : 4;",
+            "UINT32 : 4;",
+            "VOID (*B)(VOID);",
+            "const UINT8 B;",
+            "struct FOO B;",
+            "VOID **B;",
+            "union { UINT8 B; UINT16 C; } D;",
+            "\n#if 1\n UINT8 B;",
+        ] {
+            let src = format!("typedef struct {{\n UINT8 A; {declaration} UINT8 Z;\n}} REC;");
+            let r = parse(&src, "");
+            let members = r.get("REC").unwrap();
+            assert_eq!(members[1].form, Form::Unsupported, "{declaration}");
+        }
+    }
+
     #[test]
     fn comments_are_options_and_declarations_are_types() {
         let src = "typedef struct {\n/** Offset 0x0048 - SPD Data Length\n 0x100:256 Bytes, 0x200:512 Bytes, 0x400:1024 Bytes\n**/\n UINT16 MemorySpdDataLen;\n/** Offset 0x004a\n 0: Initialize; <b>1: Skip</b>\n $EN_DIS\n**/\n UINT8 SkipMpInit;\n/** Offset 0x004b */\n UINT16 RcompTarget[5];\n} FSP_M_CONFIG;";
         let r = parse(src, "");
-        let fields = &r["FSP_M_CONFIG"];
+        let fields = r.get("FSP_M_CONFIG").unwrap();
         assert_eq!(fields[0].offset, Some(0x48));
         assert_eq!(fields[0].choices()[1], (512, "512 Bytes".into()));
         assert_eq!(fields[1].choices()[1], (1, "Skip".into()));

@@ -6,8 +6,9 @@ mod emit;
 mod header;
 
 pub use binary::{Component, Kind, components};
-use header::{Member, Records, opaque, scalar};
+use header::{Form, Member, Records, opaque, scalar};
 use std::{
+    collections::BTreeSet,
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -230,7 +231,7 @@ impl Layout<'_> {
                     count: Some(1),
                     array: false,
                     doc: vec![doc.into()],
-                    pointer: false,
+                    form: Form::Value,
                 },
                 c_path: format!("{path}.{name}"),
                 closed_enum: !explicit_choices.is_empty(),
@@ -259,19 +260,22 @@ impl Layout<'_> {
             .ok_or_else(|| Error::new(format!("missing {name} declaration")))?;
         let mut next = Some(base);
         for m in members {
+            if m.form == Form::Unsupported {
+                self.warnings
+                    .push(format!("{name}: unsupported `{}` left opaque", m.name));
+                next = None;
+                continue;
+            }
             let Some(offset) = m.offset.or(next) else {
                 self.warnings
                     .push(format!("{name}.{}: no proven offset", m.name));
                 continue;
             };
             let c_path = format!("{prefix}{}", m.name);
-            let primitive = if m.pointer {
-                Some((
-                    if self.ptr_width == 8 { "u64" } else { "u32" },
-                    self.ptr_width,
-                ))
-            } else {
-                scalar(&m.c_type)
+            let primitive = match m.form {
+                Form::Pointer if self.ptr_width == 8 => Some(("u64", 8)),
+                Form::Pointer | Form::Pointer32 => Some(("u32", 4)),
+                Form::Value | Form::Unsupported => scalar(&m.c_type),
             };
             if let Some((rust, width, count)) = primitive.and_then(|(r, w)| Some((r, w, m.count?)))
             {
@@ -292,7 +296,9 @@ impl Layout<'_> {
                         count,
                     });
                 }
-            } else if self.records.contains_key(&m.c_type) && m.count == Some(1) && !opaque(&m.name)
+            } else if self.records.get(&m.c_type).is_some()
+                && m.count == Some(1)
+                && !opaque(&m.name)
             {
                 let member = if m.array {
                     format!("{c_path}[0].")
@@ -316,6 +322,84 @@ impl Layout<'_> {
         }
         Ok(next)
     }
+}
+
+/// Sort the fields and reject any that overlap or leave `start..size`.
+fn check_extents(fields: &mut [Field], start: usize, size: usize) -> Result<()> {
+    fields.sort_by_key(|f| f.offset);
+    let mut edge = start;
+    for field in fields {
+        if field.offset < edge {
+            return Err(Error::new(format!(
+                "overlapping field {} at {:#x}",
+                field.item.name, field.offset
+            )));
+        }
+        edge = field.offset + field.count * field.width;
+        if edge > size {
+            return Err(Error::new(format!(
+                "field {} exceeds its record",
+                field.item.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A record that an UPD, or another table, points at.
+struct Table {
+    name: String,
+    size: usize,
+    fields: Vec<Field>,
+}
+
+fn pointees(fields: &[Field]) -> impl Iterator<Item = String> + '_ {
+    fields
+        .iter()
+        .filter(|f| matches!(f.item.form, Form::Pointer | Form::Pointer32))
+        .map(|f| f.item.c_type.clone())
+        .filter(|name| scalar(name).is_none() && name != "VOID")
+}
+
+fn table(name: &str, records: &Records, ptr_width: usize) -> Result<Table> {
+    let mut layout = Layout {
+        records,
+        defaults: &[],
+        ptr_width,
+        fields: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let size = layout.record(name, 0, 0, &format!("{name}."))?;
+    let (Some(size), None) = (size, layout.warnings.first()) else {
+        return Err(Error::new(layout.warnings.join("; ")));
+    };
+    check_extents(&mut layout.fields, 0, size)?;
+    Ok(Table {
+        name: name.to_owned(),
+        size,
+        fields: layout.fields,
+    })
+}
+
+/// Every table reachable from the UPD, and why any was left out.
+fn tables(records: &Records, upd: &Layout<'_>) -> (Vec<Table>, Vec<String>) {
+    let (mut found, mut warnings) = (Vec::new(), Vec::new());
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<_> = pointees(&upd.fields).collect();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        match table(&name, records, upd.ptr_width) {
+            Ok(table) => {
+                pending.extend(pointees(&table.fields));
+                found.push(table);
+            }
+            Err(e) => warnings.push(format!("table {name} skipped: {e}")),
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    (found, warnings)
 }
 
 /// Generate a view of one component with its matching public headers.
@@ -366,21 +450,13 @@ pub fn generate(c: &Component<'_>, header_path: &Path, options: Options) -> Resu
             defaults.len()
         )));
     }
-    layout.fields.sort_by_key(|f| f.offset);
-    let mut edge = 8;
-    for field in &layout.fields {
-        if field.offset < edge {
-            return Err(Error::new(format!(
-                "overlapping field {} at {:#x}",
-                field.item.name, field.offset
-            )));
-        }
-        edge = field.offset + field.count * field.width;
-        if edge > defaults.len() {
-            return Err(Error::new(format!("field {} exceeds UPD", field.item.name)));
-        }
-    }
+    check_extents(&mut layout.fields, 8, defaults.len())?;
     let (mut rust, enums) = emit::render(c, signature, defaults, &layout.fields, options);
+    let (tables, warnings) = tables(&records, &layout);
+    layout.warnings.extend(warnings);
+    for table in &tables {
+        rust.push_str(&emit::table_entry(table));
+    }
     if let Some(notice) = header::notice(&source) {
         rust.insert_str(0, &notice);
     }
@@ -389,6 +465,7 @@ pub fn generate(c: &Component<'_>, header_path: &Path, options: Options) -> Resu
         header_path,
         defaults.len(),
         &layout.fields,
+        &tables,
     ));
     Ok(Generated {
         rust,
@@ -467,7 +544,7 @@ pub fn generate_legacy_bsf(
                         count: Some(count),
                         array: count != 1,
                         doc: Vec::new(),
-                        pointer: false,
+                        form: Form::Value,
                     },
                     c_path: String::new(),
                     explicit_choices: choices.to_vec(),
