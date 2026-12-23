@@ -353,12 +353,12 @@ struct Table {
     fields: Vec<Field>,
 }
 
-fn pointees<'a>(fields: &'a [Field], records: &'a Records) -> impl Iterator<Item = String> + 'a {
+fn pointees(fields: &[Field]) -> impl Iterator<Item = String> + '_ {
     fields
         .iter()
         .filter(|f| matches!(f.item.form, Form::Pointer | Form::Pointer32))
-        .filter(|f| records.get(&f.item.c_type).is_some())
         .map(|f| f.item.c_type.clone())
+        .filter(|name| scalar(name).is_none() && name != "VOID")
 }
 
 fn table(name: &str, records: &Records, ptr_width: usize) -> Result<Table> {
@@ -385,14 +385,14 @@ fn table(name: &str, records: &Records, ptr_width: usize) -> Result<Table> {
 fn tables(records: &Records, upd: &Layout<'_>) -> (Vec<Table>, Vec<String>) {
     let (mut found, mut warnings) = (Vec::new(), Vec::new());
     let mut seen = BTreeSet::new();
-    let mut pending: Vec<_> = pointees(&upd.fields, records).collect();
+    let mut pending: Vec<_> = pointees(&upd.fields).collect();
     while let Some(name) = pending.pop() {
         if !seen.insert(name.clone()) {
             continue;
         }
         match table(&name, records, upd.ptr_width) {
             Ok(table) => {
-                pending.extend(pointees(&table.fields, records));
+                pending.extend(pointees(&table.fields));
                 found.push(table);
             }
             Err(e) => warnings.push(format!("table {name} skipped: {e}")),

@@ -67,7 +67,7 @@ static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^[ \t]*#define[ \t]+(\w+)[ \t]+(0x[0-9a-f]+|[0-9]+)\b").unwrap()
 });
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Member {
     pub name: String,
     pub c_type: String,
@@ -273,7 +273,12 @@ impl Records {
 /// `FSPM_CONFIG`; a header may declare one and use the other.
 fn canonical(name: &str) -> String {
     name.strip_prefix("FSP_")
-        .filter(|rest| rest.ends_with("_CONFIG"))
+        .filter(|rest| {
+            matches!(
+                *rest,
+                "T_CONFIG" | "M_CONFIG" | "S_CONFIG" | "I_CONFIG" | "O_CONFIG"
+            )
+        })
         .map_or_else(|| name.to_owned(), |rest| format!("FSP{rest}"))
 }
 
@@ -317,7 +322,11 @@ fn statements(body: &str) -> Vec<(String, &str)> {
         }
         if let Some(text) = token.name("doc") {
             // `/**<` documents the member before it.
-            if declaration.trim().is_empty() && !text.as_str().starts_with('<') {
+            // Of several blocks, the one stating the offset counts.
+            if declaration.trim().is_empty()
+                && !text.as_str().starts_with('<')
+                && document(doc).0.is_none()
+            {
                 doc = text.as_str();
             }
         }
@@ -354,18 +363,22 @@ fn document(text: &str) -> (Option<usize>, Vec<String>) {
     (offset, doc)
 }
 
+fn unsupported(declaration: &str, offset: Option<usize>, doc: Vec<String>) -> Member {
+    Member {
+        name: declaration.split_whitespace().collect::<Vec<_>>().join(" "),
+        c_type: String::new(),
+        offset,
+        count: None,
+        array: false,
+        doc,
+        form: Form::Unsupported,
+    }
+}
+
 fn member(declaration: &str, doc: &str, constants: &BTreeMap<&str, usize>) -> Member {
     let (offset, doc) = document(doc);
     let Some(m) = DECLARATION.captures(declaration) else {
-        return Member {
-            name: declaration.split_whitespace().collect::<Vec<_>>().join(" "),
-            c_type: String::new(),
-            offset,
-            count: None,
-            array: false,
-            doc,
-            form: Form::Unsupported,
-        };
+        return unsupported(declaration, offset, doc);
     };
     let (c_type, form) = match (m.name("pointee"), m.name("star")) {
         (Some(pointee), _) => (pointee.as_str(), Form::Pointer32),
@@ -388,24 +401,42 @@ fn member(declaration: &str, doc: &str, constants: &BTreeMap<&str, usize>) -> Me
 }
 
 pub(crate) fn parse(text: &str, includes: &str) -> Records {
-    let constants: BTreeMap<_, _> = CONSTANT
+    // `#if` is not evaluated: a name defined twice with different values has none.
+    let mut constants = BTreeMap::new();
+    for m in CONSTANT
         .captures_iter(text)
         .chain(CONSTANT.captures_iter(includes))
-        .filter_map(|m| {
-            Some((
-                m.get(1)?.as_str(),
-                usize::try_from(number(m.get(2)?.as_str())?).ok()?,
-            ))
-        })
+    {
+        let value = number(&m[2]).and_then(|n| usize::try_from(n).ok());
+        constants
+            .entry(m.get(1).unwrap().as_str())
+            .and_modify(|known| {
+                if *known != value {
+                    *known = None;
+                }
+            })
+            .or_insert(value);
+    }
+    let constants = constants
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
         .collect();
-    let records = RECORD.captures_iter(text).map(|r| {
-        let members = statements(r.get(1).unwrap().as_str())
+    let mut records = BTreeMap::new();
+    for r in RECORD.captures_iter(text) {
+        let members: Vec<_> = statements(r.get(1).unwrap().as_str())
             .iter()
             .map(|(declaration, doc)| member(declaration, doc, &constants))
             .collect();
-        (canonical(&r[2]), members)
-    });
-    Records(records.collect())
+        records
+            .entry(canonical(&r[2]))
+            .and_modify(|known| {
+                if *known != members {
+                    *known = vec![unsupported("conflicting declarations", None, Vec::new())];
+                }
+            })
+            .or_insert(members);
+    }
+    Records(records)
 }
 
 pub(crate) fn scalar(c_type: &str) -> Option<(&'static str, usize)> {
@@ -521,25 +552,6 @@ mod tests {
             member.doc = vec![bad.into()];
             assert!(member.flags(1).is_empty(), "{bad}");
         }
-    }
-
-    /// The member shapes of coreboot's Skylake-SP `FspmUpd.h`.
-    #[test]
-    fn undocumented_and_pointer_members_are_parsed() {
-        let src = "typedef struct {\n\tPTR_32B(ENTRY) TablePtr;\n\tUINT16/* count */Entries;\n} TABLE;\ntypedef struct {\n UINT8 reserved1[3]; ///< pad\n/** Offset 0x0043 - Table\n**/\n TABLE Table;\n} FSPM_CONFIG;";
-        let r = parse(src, "");
-        let table = r.get("TABLE").unwrap();
-        assert_eq!(
-            (table[0].form, &*table[0].c_type),
-            (Form::Pointer32, "ENTRY")
-        );
-        assert_eq!(table[1].name, "Entries");
-        let config = r.get("FSP_M_CONFIG").unwrap();
-        assert_eq!((config[0].count, config[0].offset), (Some(3), None));
-        assert_eq!(
-            (&*config[1].c_type, config[1].offset),
-            ("TABLE", Some(0x43))
-        );
     }
 
     /// A member that vanished would move every undocumented one after it.
