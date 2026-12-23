@@ -63,9 +63,8 @@ static BIT_VALUE_LABEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:0x[0-9a-fA-F]+|[0-9]+)\s*\(").unwrap());
 static SIGNATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*#define\s+(\w+SIGNATURE)\s+(0x[0-9a-f]+)\b").unwrap());
-static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[ \t]*#define[ \t]+(\w+)[ \t]+(0x[0-9a-f]+|[0-9]+)\b").unwrap()
-});
+static DEFINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#define[ \t]+(\w+)\b(.*)$").unwrap());
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Member {
@@ -308,32 +307,28 @@ pub(crate) fn signatures(source: &str) -> BTreeMap<String, [u8; 8]> {
         .collect()
 }
 
-/// The statements of a record body, each with the doc comment before it.
-fn statements(body: &str) -> Vec<(String, &str)> {
+/// The statements of a record body, each with the doc comments before it.
+fn statements(body: &str) -> Vec<(String, Vec<&str>)> {
     let mut found = Vec::new();
-    let (mut declaration, mut doc, mut last) = (String::new(), "", 0);
+    let (mut declaration, mut docs, mut last) = (String::new(), Vec::new(), 0);
     for token in TOKEN.captures_iter(body) {
         let whole = token.get(0).unwrap();
         declaration.push_str(&body[last..whole.start()]);
         last = whole.end();
         if whole.as_str() == ";" {
-            found.push((std::mem::take(&mut declaration), std::mem::take(&mut doc)));
+            found.push((std::mem::take(&mut declaration), std::mem::take(&mut docs)));
             continue;
         }
         if let Some(text) = token.name("doc") {
             // `/**<` documents the member before it.
-            // Of several blocks, the one stating the offset counts.
-            if declaration.trim().is_empty()
-                && !text.as_str().starts_with('<')
-                && document(doc).0.is_none()
-            {
-                doc = text.as_str();
+            if declaration.trim().is_empty() && !text.as_str().starts_with('<') {
+                docs.push(text.as_str());
             }
         }
         declaration.push(' ');
     }
     declaration.push_str(&body[last..]);
-    found.push((declaration, doc));
+    found.push((declaration, docs));
     found.retain(|(declaration, _)| !declaration.trim().is_empty());
     found
 }
@@ -375,8 +370,15 @@ fn unsupported(declaration: &str, offset: Option<usize>, doc: Vec<String>) -> Me
     }
 }
 
-fn member(declaration: &str, doc: &str, constants: &BTreeMap<&str, usize>) -> Member {
-    let (offset, doc) = document(doc);
+fn member(declaration: &str, docs: &[&str], constants: &BTreeMap<&str, Option<usize>>) -> Member {
+    let (offsets, docs): (Vec<_>, Vec<_>) = docs.iter().map(|doc| document(doc)).unzip();
+    let doc = docs.concat();
+    let mut offsets = offsets.into_iter().flatten();
+    let offset = offsets.next();
+    if offsets.any(|other| Some(other) != offset) {
+        let conflict = format!("{} (conflicting offsets)", declaration.trim());
+        return unsupported(&conflict, None, doc);
+    }
     let Some(m) = DECLARATION.captures(declaration) else {
         return unsupported(declaration, offset, doc);
     };
@@ -392,7 +394,7 @@ fn member(declaration: &str, doc: &str, constants: &BTreeMap<&str, usize>) -> Me
         count: m.name("count").map_or(Some(1), |c| {
             number(c.as_str())
                 .and_then(|n| usize::try_from(n).ok())
-                .or_else(|| constants.get(c.as_str()).copied())
+                .or_else(|| constants.get(c.as_str()).copied().flatten())
         }),
         array: m.name("count").is_some(),
         doc,
@@ -403,11 +405,14 @@ fn member(declaration: &str, doc: &str, constants: &BTreeMap<&str, usize>) -> Me
 pub(crate) fn parse(text: &str, includes: &str) -> Records {
     // `#if` is not evaluated: a name defined twice with different values has none.
     let mut constants = BTreeMap::new();
-    for m in CONSTANT
+    for m in DEFINE
         .captures_iter(text)
-        .chain(CONSTANT.captures_iter(includes))
+        .chain(DEFINE.captures_iter(includes))
     {
-        let value = number(&m[2]).and_then(|n| usize::try_from(n).ok());
+        let value = m.get(2).unwrap().as_str();
+        let value = value.split("//").next().unwrap();
+        let value = value.split("/*").next().unwrap().trim();
+        let value = number(value).and_then(|n| usize::try_from(n).ok());
         constants
             .entry(m.get(1).unwrap().as_str())
             .and_modify(|known| {
@@ -417,15 +422,11 @@ pub(crate) fn parse(text: &str, includes: &str) -> Records {
             })
             .or_insert(value);
     }
-    let constants = constants
-        .into_iter()
-        .filter_map(|(name, value)| Some((name, value?)))
-        .collect();
     let mut records = BTreeMap::new();
     for r in RECORD.captures_iter(text) {
         let members: Vec<_> = statements(r.get(1).unwrap().as_str())
             .iter()
-            .map(|(declaration, doc)| member(declaration, doc, &constants))
+            .map(|(declaration, docs)| member(declaration, docs, &constants))
             .collect();
         records
             .entry(canonical(&r[2]))
